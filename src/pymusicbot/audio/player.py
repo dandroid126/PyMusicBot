@@ -11,6 +11,10 @@ player rejoins its channel itself (`recover`), as long as it was playing and was
 purpose. discord.py also cleans a voice client up when a reconnect fails, so being cleaned up
 doesn't mean someone removed the bot. Only a "left the channel" event that discord.py wasn't
 expecting from its own disconnecting means that (`PlayerVoiceClient.removed`).
+
+A reconnect can also leave discord.py's player dead without ending the song: its audio thread
+gives up waiting and exits, but the player stays attached and counts as playing. So `_start`
+clears any player still attached, and `check_playback` restarts a song whose audio stopped moving.
 """
 
 from __future__ import annotations
@@ -49,6 +53,7 @@ POLL_SECONDS = 0.5  # how often to look at the voice connection while waiting on
 RECONNECT_WAIT = 60.0  # seconds to wait for discord.py to finish reconnecting to voice
 LEFT_CHECK = 10.0  # seconds after a "left voice" event to see whether it was only a reconnect
 CONNECT_WAIT = 10.0  # seconds a command waits for a reconnect that's already underway
+STALL_SECONDS = 60.0  # seconds a song can go without its audio moving before it's restarted
 RECONNECT = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
 
 
@@ -117,6 +122,8 @@ class GuildPlayer:
         self._voice_ref: discord.VoiceClient | None = None  # the last connection, even if discord.py forgets it
         self.voice_down_since: float | None = None  # when voice was first seen down while wanted
         self._recovering = False
+        # The audio and frame count last seen by stalled_for(), and since when they've been unchanged.
+        self._progress: tuple[discord.AudioSource | None, int, float] | None = None
 
     # State
 
@@ -157,6 +164,32 @@ class GuildPlayer:
     @property
     def position(self) -> float:
         return self.audio.position if self.audio else 0.0
+
+    def stalled_for(self, now: float) -> float:
+        """How long the bot has been connected with audio to send but none going out: the audio
+        the voice connection is sending stopped moving, or songs are waiting with none playing.
+        0 when fine, when paused, and while a song is loading.
+
+        A playing voice connection is judged by its own audio, not the player's state, so a dead
+        player that discord.py still counts as playing shows up even if a bug cleared the player.
+        """
+        voice = self.voice
+        loading = self.current is not None and self.audio is None  # _start() hasn't made its audio yet
+        if voice is None or voice.is_paused() or loading or self._recovering:
+            self._progress = None
+            return 0.0
+        if voice.is_playing():
+            audio = voice.source
+            frames = getattr(audio, "frames", 0)
+        elif self.current is not None or self.queue or self.autoplay or self._autoplay_pool:
+            audio, frames = None, 0
+        else:
+            self._progress = None
+            return 0.0
+        if self._progress is None or self._progress[0] is not audio or self._progress[1] != frames:
+            self._progress = (audio, frames, now)
+            return 0.0
+        return now - self._progress[2]
 
     # Connection
 
@@ -227,6 +260,26 @@ class GuildPlayer:
                 await self._advance()
         finally:
             self._recovering = False
+
+    async def check_playback(self, now: float) -> None:
+        """Restart playback that stalled without ending. A voice reconnect can leave discord.py's
+        player dead without ever calling the song's `after`, so nothing else would notice."""
+        if self.stalled_for(now) < STALL_SECONDS:
+            return
+        track = self.current
+        if track is not None:
+            log.warning("Playback of %s in %s stalled; restarting it", track.title, self.guild)
+            position = self.position if self.audio is not None else track.start_offset
+            self._put_back(track, position)
+            self._play_id += 1  # if the old play() ever does end, that's ignored
+            self._clear_current()
+        else:
+            log.warning("Playback in %s stalled; starting the next song", self.guild)
+        self._progress = None
+        voice = self.voice
+        if voice is not None and (voice.is_playing() or voice.is_paused()):
+            voice.stop()
+        await self._advance()
 
     # Queueing
 
@@ -440,7 +493,22 @@ class GuildPlayer:
         self.wanted_channel_id = voice.channel.id
         self.stopped_on_purpose = False
         self.left_voice = None
-        voice.play(audio, after=after)
+        if voice.is_playing() or voice.is_paused():
+            # No song of ours is playing when one starts, so this is a dead leftover: when a voice
+            # reconnect outlasts its wait, discord.py's audio thread exits without stopping its
+            # player, which then counts as playing forever and makes play() refuse.
+            log.warning("Clearing a leftover voice player in %s", self.guild)
+            voice.stop()
+        try:
+            voice.play(audio, after=after)
+        except discord.ClientException as e:
+            # Keep the track for check_playback() to retry, instead of leaving it marked as playing.
+            log.warning("Couldn't play %s in %s: %s; trying again soon", track.title, self.guild, e)
+            audio.cleanup()
+            self._put_back(track, position)
+            self._clear_current()
+            self.bot.on_track_change(self)
+            return True
         log.info("Playing %s in %s", track.title, voice.channel)
         self.bot.on_track_change(self)
         if not self.queue:
@@ -604,12 +672,15 @@ class PlayerManager:
 
     async def check_voice(self) -> None:
         """Rejoin wherever voice was lost while playing: a reconnect that's stuck or failed, or a
-        connection discord.py forgot because Discord replaced the session. Runs every 30 seconds, and right
-        after the bot reconnects to Discord."""
+        connection discord.py forgot because Discord replaced the session. Where voice is fine,
+        restart playback that stalled. Runs every 30 seconds, and right after the bot reconnects
+        to Discord."""
         now = time.monotonic()
         for player in list(self._players.values()):
             if player.wanted_channel_id is None or player._recovering or player.voice is not None:
                 player.voice_down_since = None
+                if not player._recovering:
+                    await player.check_playback(now)
                 continue
             if player.voice_down_since is None:
                 player.voice_down_since = now

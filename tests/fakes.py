@@ -68,7 +68,15 @@ class FakeVoice(discord.VoiceClient):
         self.paused = False
 
     def play(self, source, *, after=None, **kwargs) -> None:
+        if self.is_playing():
+            raise discord.ClientException("Already playing audio.")
         self.source, self.after, self.paused = source, after, False
+
+    def abandon(self) -> None:
+        """What discord.py does when a reconnect outlasts its audio thread's wait: the thread
+        exits and calls `after`, but the player stays attached and still counts as playing."""
+        after = self.after
+        after(None)
 
     def stop(self) -> None:
         self.finish()
@@ -239,6 +247,8 @@ class FakeInteraction:
         self.channel_id = channel_id
         self.namespace = SimpleNamespace(**{k: str(v) if not isinstance(v, str) else v for k, v in namespace.items()})
         self.command = None
+        self.type = discord.InteractionType.application_command
+        self.data = {}
         self.sent: list[dict] = []
         self.response = FakeResponse(self)
         self.followup = FakeFollowup(self)
@@ -273,6 +283,8 @@ async def invoke(bot: MusicBot, path: str, interaction: FakeInteraction, **optio
     """Run a slash command: its checks, then its callback, with the bot's error handling."""
     command = find_command(bot, path)
     interaction.command = command
+    if not await bot.tree.interaction_check(interaction):
+        return
     try:
         if not await command._check_can_run(interaction):
             raise app_commands.CheckFailure()
@@ -303,9 +315,22 @@ async def make_bot(tmp_path: Path, config_toml: str = "") -> MusicBot:
     return bot
 
 
+class FakeAudio(SimpleNamespace):
+    """Audio that keeps moving: each look at `frames` sees more, until a test sets `stuck`."""
+
+    stuck = False
+    _frames = 0
+
+    @property
+    def frames(self) -> int:
+        if not self.stuck:
+            self._frames += 1
+        return self._frames
+
+
 def fake_audio(player, track, position):
     """Replaces GuildPlayer._make_audio: no FFmpeg, just what the player needs."""
-    return SimpleNamespace(position=position, volume=player.volume / 100, cleanup=lambda: None, track=track)
+    return FakeAudio(position=position, volume=player.volume / 100, cleanup=lambda: None, track=track)
 
 
 async def settle() -> None:

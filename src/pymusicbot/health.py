@@ -7,8 +7,9 @@ monitor alerts on "down", and also when the calls stop (the bot crashed, froze o
 Healthy means connected to Discord, and playing wherever the bot is expected to: where it was
 playing and wasn't stopped on purpose, and in every server with both a /setvc channel and a
 default playlist (unless stopped there on purpose). That's judged from the settings, not only
-from the player's own state, so a bug that clears the player is still caught. Short gaps, like
-loading the next song or reconnecting, are ignored for GRACE_SECONDS.
+from the player's own state, so a bug that clears the player is still caught. Playing means the
+audio is moving, not only that discord.py says it's playing. Short gaps, like loading the next
+song or reconnecting, are ignored for GRACE_SECONDS.
 """
 
 from __future__ import annotations
@@ -21,6 +22,8 @@ from urllib.parse import urlsplit, urlunsplit
 
 import aiohttp
 from discord.ext import tasks
+
+from .audio.player import STALL_SECONDS
 
 if TYPE_CHECKING:
     import discord
@@ -112,7 +115,10 @@ class HealthPush:
     def _playing(self, guild: discord.Guild) -> bool:
         player = self.bot.players.find(guild.id)
         voice = player.voice if player is not None else None
-        return voice is not None and (voice.is_playing() or voice.is_paused())
+        if voice is None or not (voice.is_playing() or voice.is_paused()):
+            return False
+        # discord.py can report a dead player as playing, so also check the audio is moving.
+        return player.stalled_for(time.monotonic()) < STALL_SECONDS
 
     # What's going on, when nothing's wrong
 

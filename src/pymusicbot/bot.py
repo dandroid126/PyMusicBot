@@ -33,6 +33,19 @@ EXTENSIONS = (
 )
 
 
+class CommandTree(app_commands.CommandTree):
+    """Logs every slash command with who ran it and where."""
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        """Log who ran which command, before its checks, so refused attempts show up too."""
+        if interaction.type is discord.InteractionType.application_command:
+            command = interaction.command
+            name = command.qualified_name if command else (interaction.data or {}).get("name", "?")
+            where = interaction.guild.name if interaction.guild else "a DM"
+            log.info("/%s by %s (%s) in %s", name, interaction.user.name, interaction.user.id, where)
+        return True
+
+
 class MusicBot(commands.Bot):
     def __init__(self, config: Config, settings: SettingsStore):
         # Default intents cover servers and voice states. Slash commands don't need the
@@ -41,6 +54,7 @@ class MusicBot(commands.Bot):
             command_prefix=commands.when_mentioned,
             intents=discord.Intents.default(),
             help_command=None,
+            tree_cls=CommandTree,
             # Empty: discord.py asks Discord for the application's owner.
             owner_ids=set(config.owner_ids),
             status=STATUSES[config.presence.status],

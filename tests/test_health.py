@@ -7,6 +7,7 @@ import pytest
 from conftest import run
 from fakes import GUILD_ID, VOICE_CHANNEL_ID, settle
 from pymusicbot import health as health_module
+from pymusicbot.audio.player import STALL_SECONDS
 from pymusicbot.audio.track import Requester, Track
 from pymusicbot.bot import MusicBot
 from pymusicbot.config import ConfigError, load_config
@@ -111,6 +112,41 @@ def test_lost_voice_while_playing_is_down(monitored):
         await player.connect(world.voice)
         await player.add(track("a"))
         world.voice_client.forget()  # and somehow not recovered
+        world.health.problems()
+        later(world)
+        assert world.health.problems() == ["Not playing in Test Server for 2 min"]
+
+    run(scenario())
+
+
+def test_a_song_whose_audio_stopped_moving_is_down(monitored):
+    """discord.py said the dead player was still playing, so health reported "Playing" all night."""
+    async def scenario():
+        world = await monitored(radio=False)
+        player = world.bot.players.get(GUILD_ID)
+        await player.connect(world.voice)
+        await player.add(track("a"))
+        player.audio.stuck = True
+        world.health.problems()
+        later(world, STALL_SECONDS)
+        world.health.problems()
+        later(world)
+        assert world.health.problems() == ["Not playing in Test Server for 2 min"]
+
+    run(scenario())
+
+
+def test_a_dead_player_is_down_even_after_the_player_forgot_its_song(monitored):
+    """Judged by the voice connection's own audio, so a bug that clears the player is still caught."""
+    async def scenario():
+        world = await monitored(radio=False)
+        player = world.bot.players.get(GUILD_ID)
+        await player.connect(world.voice)
+        await player.add(track("a"))
+        player.audio.stuck = True
+        player._clear_current()  # the voice connection still "plays" the dead audio
+        world.health.problems()
+        later(world, STALL_SECONDS)
         world.health.problems()
         later(world)
         assert world.health.problems() == ["Not playing in Test Server for 2 min"]
