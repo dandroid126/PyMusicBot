@@ -79,12 +79,11 @@ def test_autostart_leaves_a_playing_server_alone(make_world, tmp_path):
 # Leave when alone
 
 
-def test_stops_after_being_alone_long_enough(make_world, monkeypatch):
+def test_stops_after_being_alone_long_enough(make_world, clock):
     async def scenario():
         world = await make_world("[player]\nalone_time_until_stop = 30\n")
         manager = world.bot.players
-        clock = [100.0]
-        monkeypatch.setattr(player_module.time, "monotonic", lambda: clock[0])
+        clock.now = 100.0
         listener = world.user(2)
         player = manager.get(GUILD_ID)
         await player.connect(world.voice)
@@ -98,11 +97,11 @@ def test_stops_after_being_alone_long_enough(make_world, monkeypatch):
         manager._check_alone(world.guild)
         assert manager._alone_since[GUILD_ID] == 100.0
 
-        clock[0] = 120.0
+        clock.now = 120.0
         await manager._stop_when_alone.coro(manager)
         assert player.current is not None  # not yet: 20 of 30 seconds
 
-        clock[0] = 131.0
+        clock.now = 131.0
         await manager._stop_when_alone.coro(manager)
         await settle()
         assert player.current is None and world.voice_client is None
@@ -129,17 +128,16 @@ def test_someone_coming_back_cancels_the_timer(make_world, monkeypatch):
 # Kicked from voice
 
 
-def test_queue_is_cleared_when_the_bot_is_disconnected_by_someone_else(make_world, monkeypatch):
+def test_queue_is_cleared_when_the_bot_is_disconnected_by_someone_else(make_world, clock):
     async def scenario():
         world = await make_world()
-        monkeypatch.setattr(player_module.asyncio, "sleep", _no_sleep)
         player = world.bot.players.get(GUILD_ID)
         await player.connect(world.voice)
         await player.add(track("a"))
         await player.add(track("b"))
         await world.voice_client.kick()
         await settle()
-        await world.bot.players.on_voice_state_update(BOT_MEMBER(world), None, SimpleNamespace(channel=None))
+        await left_voice(world, clock)
         assert player.current is None and not player.queue
         assert player.wanted_channel_id is None  # not rejoined
         await world.bot.players.check_voice()
@@ -148,30 +146,34 @@ def test_queue_is_cleared_when_the_bot_is_disconnected_by_someone_else(make_worl
     run(scenario())
 
 
-async def _no_sleep(seconds):
-    return None
-
-
 def BOT_MEMBER(world):
     return SimpleNamespace(id=BOT_ID, guild=world.guild)
+
+
+async def left_voice(world, clock):
+    """Discord's "the bot left voice" event, given the time the handler takes to check it."""
+    handling = asyncio.ensure_future(
+        world.bot.players.on_voice_state_update(BOT_MEMBER(world), None, SimpleNamespace(channel=None))
+    )
+    await clock.advance(player_module.LEFT_CHECK + 1)
+    await handling
 
 
 # Voice connection drops (soak test 2026-10: a slow reconnect cleared the queue and stopped playback)
 
 
-def test_a_slow_voice_reconnect_keeps_everything(make_world, monkeypatch):
+def test_a_slow_voice_reconnect_keeps_everything(make_world, clock):
     async def scenario():
         world = await make_world()
-        monkeypatch.setattr(player_module.asyncio, "sleep", _no_sleep)
         player = world.bot.players.get(GUILD_ID)
         await player.connect(world.voice)
         await player.add(track("a"))
         await player.add(track("b"))
         world.voice_client.reconnecting = True  # still reconnecting after the "left voice" check
-        await world.bot.players.on_voice_state_update(BOT_MEMBER(world), None, SimpleNamespace(channel=None))
+        await left_voice(world, clock)
         assert player.current.title == "a" and [t.title for t in player.queue] == ["b"]
         world.voice_client.reconnecting = False
-        await world.bot.players.on_voice_state_update(BOT_MEMBER(world), None, SimpleNamespace(channel=None))
+        await left_voice(world, clock)
         assert player.current.title == "a" and [t.title for t in player.queue] == ["b"]
 
     run(scenario())
@@ -188,7 +190,7 @@ def test_a_song_cut_off_by_a_reconnect_resumes_where_it_stopped(make_world, monk
         player.audio.position = 42.0
         voice = world.voice_client
         voice.reconnecting = True
-        voice.finish()  # discord.py's audio thread ends the song when the connection drops
+        voice.crash(OSError("Bad file descriptor"))  # discord.py's audio thread dies when the connection drops
         await asyncio.sleep(0.6)  # the player is waiting for the reconnect
         assert player.current is None and [t.title for t in player.queue] == ["a", "b"]
         voice.reconnecting = False
@@ -224,7 +226,7 @@ def test_a_dead_player_left_by_a_reconnect_doesnt_stop_the_music(make_world):
     run(scenario())
 
 
-def test_a_stalled_song_is_restarted_where_it_stopped(make_world, monkeypatch):
+def test_a_stalled_song_is_restarted_where_it_stopped(make_world, clock):
     """A dead player that never calls `after`: nothing would end the song, so check_voice does."""
     async def scenario():
         world = await make_world()
@@ -232,10 +234,8 @@ def test_a_stalled_song_is_restarted_where_it_stopped(make_world, monkeypatch):
         await player.connect(world.voice)
         await player.add(track("a"))
         await player.add(track("b"))
-        clock = [1000.0]
-        monkeypatch.setattr(player_module.time, "monotonic", lambda: clock[0])
         await world.bot.players.check_voice()
-        clock[0] += 61
+        clock.now += 61
         await world.bot.players.check_voice()
         old_audio = player.audio
         assert old_audio.track.title == "a"  # still moving: left alone
@@ -244,10 +244,10 @@ def test_a_stalled_song_is_restarted_where_it_stopped(make_world, monkeypatch):
         old_audio.position = 42.0
         world.voice_client.after = lambda error: None  # attached, "playing", but dead
         await world.bot.players.check_voice()
-        clock[0] += 31
+        clock.now += 31
         await world.bot.players.check_voice()
         assert player.audio is old_audio  # a short stall is left alone
-        clock[0] += 30
+        clock.now += 30
         await world.bot.players.check_voice()
         assert player.audio is not old_audio
         assert player.current.title == "a" and player.current.start_offset == 42.0
@@ -256,26 +256,24 @@ def test_a_stalled_song_is_restarted_where_it_stopped(make_world, monkeypatch):
     run(scenario())
 
 
-def test_a_paused_song_isnt_stalled(make_world, monkeypatch):
+def test_a_paused_song_isnt_stalled(make_world, clock):
     async def scenario():
         world = await make_world()
         player = world.bot.players.get(GUILD_ID)
         await player.connect(world.voice)
         await player.add(track("a"))
-        clock = [1000.0]
-        monkeypatch.setattr(player_module.time, "monotonic", lambda: clock[0])
         player.pause()
         player.audio.stuck = True
         audio = player.audio
         for _ in range(5):
             await world.bot.players.check_voice()
-            clock[0] += 60
+            clock.now += 60
         assert player.audio is audio and player.paused
 
     run(scenario())
 
 
-def test_a_song_that_takes_long_to_load_isnt_restarted(make_world, monkeypatch):
+def test_a_song_that_takes_long_to_load_isnt_restarted(make_world, clock):
     """Loading isn't a stall: restarting it would only load the same song twice at once."""
     async def scenario():
         world = await make_world()
@@ -292,11 +290,9 @@ def test_a_song_that_takes_long_to_load_isnt_restarted(make_world, monkeypatch):
         world.bot.sources.ensure_stream = slow_stream
         adding = asyncio.create_task(player.add(track("a")))
         await settle()
-        clock = [1000.0]
-        monkeypatch.setattr(player_module.time, "monotonic", lambda: clock[0])
         for _ in range(4):
             await world.bot.players.check_voice()
-            clock[0] += 61
+            clock.now += 61
         assert loads == ["a"]
         loaded.set()
         await adding
@@ -305,7 +301,7 @@ def test_a_song_that_takes_long_to_load_isnt_restarted(make_world, monkeypatch):
     run(scenario())
 
 
-def test_waiting_songs_with_nothing_playing_are_started(make_world, monkeypatch):
+def test_waiting_songs_with_nothing_playing_are_started(make_world, clock):
     """If play() fails, the song is put back; check_voice starts it once things settle."""
     async def scenario():
         world = await make_world()
@@ -316,10 +312,8 @@ def test_waiting_songs_with_nothing_playing_are_started(make_world, monkeypatch)
         await player.add(track("a"))
         assert player.current is None and [t.title for t in player.queue] == ["a"]
         del voice.play  # back to working
-        clock = [1000.0]
-        monkeypatch.setattr(player_module.time, "monotonic", lambda: clock[0])
         await world.bot.players.check_voice()
-        clock[0] += 61
+        clock.now += 61
         await world.bot.players.check_voice()
         assert player.current.title == "a" and voice.after is not None
 
@@ -368,11 +362,10 @@ def test_a_replaced_discord_session_rejoins_and_carries_on(make_world):
     run(scenario())
 
 
-def test_a_failed_reconnect_rejoins_and_carries_on(make_world, monkeypatch):
+def test_a_failed_reconnect_rejoins_and_carries_on(make_world, clock):
     """DJ_Nina, 2026-10-30: discord.py gave up reconnecting and cleaned up, which looked like being kicked."""
     async def scenario():
         world = await make_world()
-        monkeypatch.setattr(player_module.asyncio, "sleep", _no_sleep)
         player = world.bot.players.get(GUILD_ID)
         await player.connect(world.voice)
         await player.add(track("a"))
@@ -381,7 +374,7 @@ def test_a_failed_reconnect_rejoins_and_carries_on(make_world, monkeypatch):
         old = world.voice_client
         await old.disconnect()  # discord.py's cleanup after the failed reconnect; it ends the song too
         await settle()
-        await world.bot.players.on_voice_state_update(BOT_MEMBER(world), None, SimpleNamespace(channel=None))
+        await left_voice(world, clock)
         assert not player.stopped_on_purpose and player.wanted_channel_id == VOICE_CHANNEL_ID
         await world.bot.players.check_voice()
         await settle()
@@ -392,61 +385,7 @@ def test_a_failed_reconnect_rejoins_and_carries_on(make_world, monkeypatch):
     run(scenario())
 
 
-class ClosedVoiceSocket:
-    """The voice websocket: dropped with 1006, and once closed by discord.py, with 1000."""
-
-    def __init__(self):
-        self.close_code = 1006
-        self.seq_ack = -1
-        self.secret_key = None
-
-    async def poll_event(self):
-        raise discord.ConnectionClosed(self, shard_id=None, code=self.close_code)
-
-    async def close(self):
-        self.close_code = 1000
-
-
-def real_voice_client(monkeypatch):
-    """A PlayerVoiceClient on discord.py's real connection code, with the gateway faked."""
-    client = Mock(loop=asyncio.get_running_loop())
-    channel = Mock(id=VOICE_CHANNEL_ID, **{"_get_voice_client_key.return_value": (GUILD_ID, "guild_id")})
-    voice = player_module.PlayerVoiceClient(client, channel)
-    voice._connection.timeout = 0.01
-    voice._connection.ws = ClosedVoiceSocket()
-
-    async def change_voice_state(*, channel, **kwargs):
-        if channel is None:  # Discord confirms a moment after the bot asks to leave
-            asyncio.get_running_loop().call_later(
-                0.001, lambda: asyncio.ensure_future(voice.on_voice_state_update({"channel_id": None}))
-            )
-
-    channel.guild.change_voice_state = change_voice_state
-    monkeypatch.setattr("discord.voice_state.ExponentialBackoff", lambda: SimpleNamespace(delay=lambda: 0))
-    return voice
-
-
-def test_discord_py_cleaning_up_after_a_failed_reconnect_isnt_being_removed(monkeypatch):
-    async def scenario():
-        voice = real_voice_client(monkeypatch)
-        await asyncio.wait_for(voice._connection._poll_voice_ws(True), timeout=5)
-        await asyncio.sleep(0.01)
-        assert voice.cleaned_up and not voice.removed
-
-    run(scenario())
-
-
-def test_discord_py_reporting_an_unexpected_leave_is_being_removed(monkeypatch):
-    async def scenario():
-        voice = real_voice_client(monkeypatch)
-        await voice.on_voice_state_update({"channel_id": None})
-        await asyncio.sleep(0.01)
-        assert voice.cleaned_up and voice.removed
-
-    run(scenario())
-
-
-def test_a_stuck_reconnect_is_given_a_minute_then_rejoined(make_world, monkeypatch):
+def test_a_stuck_reconnect_is_given_a_minute_then_rejoined(make_world, clock):
     async def scenario():
         world = await make_world()
         player = world.bot.players.get(GUILD_ID)
@@ -454,11 +393,9 @@ def test_a_stuck_reconnect_is_given_a_minute_then_rejoined(make_world, monkeypat
         await player.add(track("a"))
         old = world.voice_client
         old.reconnecting = True
-        clock = [1000.0]
-        monkeypatch.setattr(player_module.time, "monotonic", lambda: clock[0])
         await world.bot.players.check_voice()
         assert world.voice_client is old  # discord.py gets time to reconnect by itself
-        clock[0] += 61
+        clock.now += 61
         await world.bot.players.check_voice()
         await settle()
         assert world.voice_client is not old and world.voice_client.is_connected()

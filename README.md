@@ -60,6 +60,11 @@ Linux on Python 3.12 or newer. It's the one source of truth: server owners insta
   other packages, including Deno (the JavaScript runtime yt-dlp needs, installed from PyPI),
   move together with `scripts/lock.sh --upgrade`. CI installs and tests every PR on Linux and
   Windows, including the guide's install steps and `start.bat`.
+- Voice failures: `tests/failures.py` lists every way Discord's voice connection has failed the
+  bot so far, and `tests/test_discord_failures.py` runs each one at every moment of playback.
+  A new failure is one more method there. `tests/test_discord_contract.py` checks that the
+  test fakes still behave like discord.py, so a discord.py update that changes how voice
+  fails shows up as a failing test.
 
 ## Docker image
 
