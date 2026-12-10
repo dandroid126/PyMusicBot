@@ -5,10 +5,10 @@ its audio thread, so that callback only schedules `_on_play_end` back onto the l
 
 Voice connections drop now and then. discord.py reconnects by itself and keeps the voice client
 while it does, so "not connected" can mean "reconnecting": the player waits for that instead of
-treating it as having left. A track cut off by a reconnect resumes where it stopped. When
-discord.py gives up, or forgets the connection because Discord replaced the bot's session, the
-player rejoins its channel itself (`recover`), as long as it was playing and wasn't stopped on
-purpose. discord.py also cleans a voice client up when a reconnect fails, so being cleaned up
+treating it as having left. A track cut off by a reconnect resumes where it stopped (or where a
+seek that was loading was taking it), paused if it was paused. When discord.py gives up, or
+forgets the connection because Discord replaced the bot's session, the player rejoins its
+channel itself (`recover`), as long as it was playing and wasn't stopped on purpose. discord.py also cleans a voice client up when a reconnect fails, so being cleaned up
 doesn't mean someone removed the bot. Only a "left the channel" event that discord.py wasn't
 expecting from its own disconnecting means that (`PlayerVoiceClient.removed`).
 
@@ -109,6 +109,10 @@ class GuildPlayer:
         self.text_channel_id: int | None = None  # where playback problems are reported: the last music command's channel
         self._play_id = 0  # identifies the running voice.play() call; a seek keeps it
         self._end_reason: str | None = None  # "skip" or "stop" when the bot ends a track itself
+        # Paused with /pause. Kept apart from the voice connection's own state, so a song that
+        # losing voice cut off comes back paused, as it was.
+        self._pause_wanted = False
+        self._seek: tuple[Track, float] | None = None  # a seek still loading: where the track is going
         # Autoplay: tracks from the server's default playlist, played when the queue is empty.
         # Requests always go ahead of these.
         self.autoplay: list[Track] = []
@@ -222,7 +226,10 @@ class GuildPlayer:
         return self.voice
 
     def _put_back(self, track: Track, position: float) -> None:
-        """Queue a track that was cut off to play again first, from where it stopped."""
+        """Queue a track that was cut off to play again first, from where it stopped (or from
+        where a seek that's still loading is taking it)."""
+        if self._seek is not None and self._seek[0] is track:
+            position = self._seek[1]
         resumed = replace(track, start_offset=position if track.seekable else 0.0)
         if track.requester is None:
             self.autoplay.insert(0, resumed)
@@ -320,6 +327,7 @@ class GuildPlayer:
         self.left_voice = None
         self._clear_queues()
         self._end_reason = "stop"
+        self._pause_wanted = False
         self._clear_current()
         voice = self.voice
         if voice:
@@ -329,9 +337,11 @@ class GuildPlayer:
 
     def pause(self) -> None:
         if self.voice:
+            self._pause_wanted = True
             self.voice.pause()
 
     def resume(self) -> None:
+        self._pause_wanted = False
         if self.voice:
             self.voice.resume()
 
@@ -342,18 +352,29 @@ class GuildPlayer:
 
     async def seek(self, seconds: float) -> None:
         """Restart the current track's audio at `seconds`. Raises SourceError."""
-        track, voice, old = self.current, self.voice, self.audio
-        if track is None or voice is None:
+        track = self.current
+        if track is None or self.voice is None:
             return
-        await self.bot.sources.ensure_stream(track)
+        # If losing voice cuts the track off before the seek is done, it's put back to play from
+        # here. Kept until then, or until the track is gone.
+        self._seek = (track, seconds)
+        try:
+            await self.bot.sources.ensure_stream(track)
+        except BaseException:
+            self._seek = None
+            raise
+        # Still reconnecting is fine: the source can be swapped all the same.
+        voice, old = self.voice_client, self.audio
+        if self.current is not track or voice is None or old is None or voice.source is not old:
+            return  # cut off: put back (or about to be) to play from `seconds`
+        self._seek = None
         audio = self._make_audio(track, seconds)
         was_paused = voice.is_paused()
         self.audio = audio
         voice.source = audio  # swaps the source without ending the play() call
         if was_paused:
             voice.pause()
-        if old:
-            old.cleanup()
+        old.cleanup()
 
     async def reload_autoplay(self) -> None:
         """Use the server's current default playlist from the next song on.
@@ -375,6 +396,7 @@ class GuildPlayer:
         self.wanted_channel_id = None
         self._clear_queues()
         self._end_reason = "stop"
+        self._pause_wanted = False
         self._clear_current()
 
     def reset(self, reason: str) -> None:
@@ -384,6 +406,7 @@ class GuildPlayer:
         self.left_voice = (reason, time.monotonic())
         self._clear_queues()
         self._end_reason = "stop"
+        self._pause_wanted = False
         self._clear_current()
         self.bot.on_track_change(self)
 
@@ -509,6 +532,8 @@ class GuildPlayer:
             self._clear_current()
             self.bot.on_track_change(self)
             return True
+        if self._pause_wanted:  # a paused song that losing voice cut off
+            voice.pause()
         log.info("Playing %s in %s", track.title, voice.channel)
         self.bot.on_track_change(self)
         if not self.queue:
@@ -541,6 +566,7 @@ class GuildPlayer:
                 self.queue.add(track.fresh_copy())
             elif mode == RepeatMode.SINGLE:
                 self.queue.add_at(0, track.fresh_copy())
+        self._pause_wanted = False  # the song is over (or skipped): the next one plays
         self._clear_current()
         await self._advance()
 
@@ -574,6 +600,7 @@ class GuildPlayer:
     def _clear_current(self) -> None:
         self.current = None
         self.audio = None
+        self._seek = None
         self.votes.clear()
 
     async def _report(self, text: str) -> None:

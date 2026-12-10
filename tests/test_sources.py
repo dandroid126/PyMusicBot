@@ -1,6 +1,7 @@
 """How queries become tracks, with yt-dlp replaced by a fake that records its calls."""
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 
@@ -133,7 +134,7 @@ def test_stream_urls_are_cached_then_refetched(make_sources, monkeypatch):
     sources = make_sources({page: video("abc", url="https://stream.example/1")})
     track = Track(title="abc", source=page, duration=100)
     clock = [1000.0]
-    monkeypatch.setattr(sources_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(sources_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
 
     run(sources.ensure_stream(track))
     run(sources.ensure_stream(track))

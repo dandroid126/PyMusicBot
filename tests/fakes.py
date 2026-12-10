@@ -9,8 +9,11 @@ real command tree does.
 from __future__ import annotations
 
 import asyncio
+import heapq
+import itertools
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
+from typing import Awaitable, Callable
 from unittest.mock import AsyncMock, Mock
 
 import discord
@@ -34,32 +37,52 @@ DJ_ROLE_ID = 800
 class FakeVoice(discord.VoiceClient):
     """A voice connection that records playback instead of sending audio.
 
-    Like discord.py's: while `reconnecting` it stays the server's voice client but isn't
-    connected, `disconnect()` cleans it up (a reconnect that fails works the same way), `kick()`
-    is being disconnected by someone, and `forget()` is what a replaced Discord session does:
-    dropped without being cleaned up.
+    These are the building blocks, each matching what discord.py's VoiceClient does (checked
+    against the real one in test_discord_contract.py): while `reconnecting` it stays the server's
+    voice client but isn't connected, `disconnect()` cleans it up (a reconnect that fails works
+    the same way), `kick()` is being disconnected by someone, `forget()` is what a replaced
+    Discord session does (dropped without being cleaned up), `finish()` is a song playing to its
+    end, `crash()` is the audio thread dying of an error, and `abandon()` is the audio thread
+    giving up on a reconnect, and `hang()` is audio that stops coming. The incidents built
+    from them are in failures.py.
     """
 
-    source = None  # shadows VoiceClient.source; the player swaps sources when seeking
+    _source = None
 
     def __init__(self, channel: Mock, guild: Mock):
         self.channel = channel
         self.fake_guild = guild
         self.after = None
         self.paused = False
+        self.dead = False  # the audio thread is gone, but the player is still attached
         self.disconnected = False
         self.reconnecting = False
         self.cleaned_up = False
         self.removed = False
 
+    @property
+    def source(self):
+        """Like VoiceClient.source; the player swaps it when seeking."""
+        return self._source
+
+    @source.setter
+    def source(self, audio) -> None:
+        self._source = audio
+        if isinstance(audio, FakeAudio):
+            audio.voice = self
+
+    def sending(self) -> bool:
+        """Audio is going out: connected, and a live player that isn't paused."""
+        return self.is_connected() and self.is_playing() and not self.dead
+
     def is_connected(self) -> bool:
         return not self.disconnected and not self.reconnecting
 
-    def is_paused(self) -> bool:
-        return self.paused
-
     def is_playing(self) -> bool:
-        return self.after is not None
+        return self.after is not None and not self.paused  # like discord.py, paused isn't playing
+
+    def is_paused(self) -> bool:
+        return self.after is not None and self.paused
 
     def pause(self) -> None:
         self.paused = True
@@ -70,29 +93,62 @@ class FakeVoice(discord.VoiceClient):
     def play(self, source, *, after=None, **kwargs) -> None:
         if self.is_playing():
             raise discord.ClientException("Already playing audio.")
-        self.source, self.after, self.paused = source, after, False
+        self.source, self.after, self.paused, self.dead = source, after, False, False
+        track = getattr(source, "track", None)
+        if track is not None and track.duration and source.position >= track.duration:
+            # Like FFmpeg starting past the end: nothing to play, so the song ends right away.
+            asyncio.get_running_loop().call_soon(self._ran_out, source)
+
+    def _ran_out(self, source) -> None:
+        if self.source is source and self.after is not None and not self.paused:
+            self.finish()
 
     def abandon(self) -> None:
         """What discord.py does when a reconnect outlasts its audio thread's wait: the thread
-        exits and calls `after`, but the player stays attached and still counts as playing."""
-        after = self.after
-        after(None)
+        exits, calls `after` and cleans up its audio, but the player stays attached and still
+        counts as playing."""
+        if self.after is None or self.dead:
+            return  # no audio thread to give up
+        self.dead = True
+        self._end_thread(self.after, None)
+
+    def hang(self) -> None:
+        """The audio stops coming (say, FFmpeg stuck on a stream) without the song ending."""
+        if self.source is not None:
+            self.source.stuck = True
 
     def stop(self) -> None:
-        self.finish()
+        """Stop the song: its audio thread ends and calls `after`, unless it already had."""
+        after, dead = self.after, self.dead
+        self.after, self.dead, self.paused = None, False, False
+        if after and not dead:
+            self._end_thread(after, None)
 
     def finish(self, error: Exception | None = None) -> None:
-        """End the current song, as if it played to the end."""
-        after, self.after = self.after, None
+        """End the current song, as if it played to the end: its audio ran out."""
+        self.crash(error)
+
+    def crash(self, error: Exception | None) -> None:
+        """The audio thread dies of an error mid-song, such as sending on a socket that a
+        reconnect closed. It calls `after` with the error."""
+        after, dead = self.after, self.dead
+        self.after, self.dead, self.paused = None, False, False
+        if after and not dead:
+            self._end_thread(after, error)
+
+    def _end_thread(self, after, error: Exception | None) -> None:
+        """What discord.py's audio thread does as it exits: call `after`, then clean up the audio."""
         if after:
             after(error)
+        if self.source is not None and hasattr(self.source, "cleanup"):
+            self.source.cleanup()
 
     async def disconnect(self, *, force: bool = False) -> None:
         self.disconnected = True
         self.cleaned_up = True
         if self.fake_guild.voice_client is self:
             self.fake_guild.voice_client = None
-        self.finish()
+        self.stop()
 
     async def kick(self) -> None:
         self.removed = True
@@ -316,21 +372,31 @@ async def make_bot(tmp_path: Path, config_toml: str = "") -> MusicBot:
 
 
 class FakeAudio(SimpleNamespace):
-    """Audio that keeps moving: each look at `frames` sees more, until a test sets `stuck`."""
+    """Audio that moves while it's being sent: each look at `frames` sees more, unless a test
+    set `stuck` or the voice connection playing it isn't sending (reconnecting, paused, dead)."""
 
     stuck = False
+    cleaned_up = False
+    voice: FakeVoice | None = None  # set when a FakeVoice plays it
     _frames = 0
 
     @property
     def frames(self) -> int:
-        if not self.stuck:
+        voice = self.voice
+        if not self.stuck and (voice is None or (voice.source is self and voice.sending())):
             self._frames += 1
         return self._frames
 
+    def cleanup(self) -> None:
+        self.cleaned_up = True
+
 
 def fake_audio(player, track, position):
-    """Replaces GuildPlayer._make_audio: no FFmpeg, just what the player needs."""
-    return FakeAudio(position=position, volume=player.volume / 100, cleanup=lambda: None, track=track)
+    """Replaces GuildPlayer._make_audio: no FFmpeg, just what the player needs. Every audio made
+    is kept in `bot.made_audio`, to check none is left behind uncleaned."""
+    audio = FakeAudio(position=position, volume=player.volume / 100, track=track)
+    player.bot.__dict__.setdefault("made_audio", []).append(audio)
+    return audio
 
 
 async def settle() -> None:
@@ -347,3 +413,87 @@ async def wait_until(condition, timeout: float = 5.0) -> None:
         if loop.time() > deadline:
             raise AssertionError("timed out waiting for the condition")
         await asyncio.sleep(0.01)
+
+
+class FakeClock:
+    """Virtual time for the bot's waiting, so minutes pass in an instant.
+
+    The `clock` fixture gives the player and health modules this clock in place of `time` and
+    `asyncio.sleep`, in those modules only: asyncio's own clock keeps running, so real timeouts
+    still work. Sleeps there wait until `advance()` moves time past them. `every()` adds work
+    that the bot runs on a timer, such as check_voice every 30 seconds, and `watch()` adds a
+    callback that sees the state after each step.
+    """
+
+    def __init__(self, start: float = 1000.0):
+        self.now = start
+        self._sleepers: list[tuple[float, int, asyncio.Future]] = []
+        self._order = itertools.count()
+        self._timers: list[list] = []  # [next run, interval, job]
+        self._watchers: list[Callable[[float], None]] = []
+        self.tasks: list[asyncio.Task] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float, result=None):
+        future = asyncio.get_running_loop().create_future()
+        heapq.heappush(self._sleepers, (self.now + max(seconds, 0), next(self._order), future))
+        await future
+        return result
+
+    def every(self, seconds: float, job: Callable[[], Awaitable[None]], *, first: float | None = None) -> None:
+        self._timers.append([self.now + (seconds if first is None else first), seconds, job])
+
+    def call_later(self, seconds: float, callback: Callable[[], None]) -> None:
+        async def later():
+            await self.sleep(seconds)
+            callback()
+
+        self.tasks.append(asyncio.ensure_future(later()))
+
+    def watch(self, callback: Callable[[float], None]) -> None:
+        self._watchers.append(callback)
+
+    def errors(self) -> list[BaseException]:
+        """Exceptions raised by the timed work."""
+        return [t.exception() for t in self.tasks if t.done() and not t.cancelled() and t.exception()]
+
+    async def advance(self, seconds: float) -> None:
+        """Move time forward, waking each sleep and running each timer when its time comes."""
+        end = self.now + seconds
+        while True:
+            await settle()
+            for callback in self._watchers:
+                callback(self.now)
+            due = [self._sleepers[0][0]] if self._sleepers else []
+            due += [timer[0] for timer in self._timers]
+            if not due or min(due) > end:
+                break
+            next_time = min(due)
+            self.now = max(self.now, next_time)
+            while self._sleepers and self._sleepers[0][0] <= self.now:
+                _, _, future = heapq.heappop(self._sleepers)
+                if not future.done():
+                    future.set_result(None)
+            for timer in self._timers:
+                if timer[0] <= self.now:
+                    timer[0] += timer[1]
+                    self.tasks.append(asyncio.create_task(timer[2]()))
+        self.now = end
+
+    def install(self, monkeypatch, *modules: ModuleType) -> None:
+        """Give these modules this clock as their `time.monotonic` and `asyncio.sleep`."""
+        clock = self
+
+        class AsyncioWithClock:
+            sleep = staticmethod(clock.sleep)
+
+            def __getattr__(self, name):
+                return getattr(asyncio, name)
+
+        for module in modules:
+            if hasattr(module, "time"):
+                monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=clock.monotonic))
+            if hasattr(module, "asyncio"):
+                monkeypatch.setattr(module, "asyncio", AsyncioWithClock())

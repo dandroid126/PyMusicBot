@@ -55,10 +55,8 @@ def test_kumas_example_query_is_dropped():
 
 
 @pytest.fixture
-def monitored(make_world, monkeypatch):
+def monitored(make_world, monkeypatch, clock):
     """A world whose bot reports health, connected to Discord, with a controllable clock."""
-    clock = [1000.0]
-    monkeypatch.setattr(health_module.time, "monotonic", lambda: clock[0])
 
     async def factory(*, radio=True):
         world = await make_world()
@@ -76,7 +74,7 @@ def monitored(make_world, monkeypatch):
 
 
 def later(world, seconds=GRACE_SECONDS):
-    world.clock[0] += seconds
+    world.clock.now += seconds
 
 
 def test_playing_is_healthy(monitored):
