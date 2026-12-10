@@ -199,6 +199,133 @@ def test_a_song_cut_off_by_a_reconnect_resumes_where_it_stopped(make_world, monk
     run(scenario())
 
 
+def test_a_dead_player_left_by_a_reconnect_doesnt_stop_the_music(make_world):
+    """DJ Ai, 2026-12-09: after a reconnect, play() said "Already playing audio." and the bot sat
+    silent for 18 hours, still thinking it was playing."""
+    async def scenario():
+        world = await make_world()
+        player = world.bot.players.get(GUILD_ID)
+        await player.connect(world.voice)
+        await player.add(track("a"))
+        await player.add(track("b"))
+        player.audio.position = 42.0
+        voice = world.voice_client
+        voice.reconnecting = True
+        voice.abandon()
+        await asyncio.sleep(0.6)
+        voice.reconnecting = False
+        await wait_until(lambda: player.current is not None)
+        assert player.current.title == "a" and player.current.start_offset == 42.0
+        assert player.audio.track.title == "a"  # really handed to the voice connection
+        voice.finish()
+        await settle()
+        assert player.current.title == "b"  # and it moves on when the song ends
+
+    run(scenario())
+
+
+def test_a_stalled_song_is_restarted_where_it_stopped(make_world, monkeypatch):
+    """A dead player that never calls `after`: nothing would end the song, so check_voice does."""
+    async def scenario():
+        world = await make_world()
+        player = world.bot.players.get(GUILD_ID)
+        await player.connect(world.voice)
+        await player.add(track("a"))
+        await player.add(track("b"))
+        clock = [1000.0]
+        monkeypatch.setattr(player_module.time, "monotonic", lambda: clock[0])
+        await world.bot.players.check_voice()
+        clock[0] += 61
+        await world.bot.players.check_voice()
+        old_audio = player.audio
+        assert old_audio.track.title == "a"  # still moving: left alone
+
+        old_audio.stuck = True
+        old_audio.position = 42.0
+        world.voice_client.after = lambda error: None  # attached, "playing", but dead
+        await world.bot.players.check_voice()
+        clock[0] += 31
+        await world.bot.players.check_voice()
+        assert player.audio is old_audio  # a short stall is left alone
+        clock[0] += 30
+        await world.bot.players.check_voice()
+        assert player.audio is not old_audio
+        assert player.current.title == "a" and player.current.start_offset == 42.0
+        assert [t.title for t in player.queue] == ["b"]
+
+    run(scenario())
+
+
+def test_a_paused_song_isnt_stalled(make_world, monkeypatch):
+    async def scenario():
+        world = await make_world()
+        player = world.bot.players.get(GUILD_ID)
+        await player.connect(world.voice)
+        await player.add(track("a"))
+        clock = [1000.0]
+        monkeypatch.setattr(player_module.time, "monotonic", lambda: clock[0])
+        player.pause()
+        player.audio.stuck = True
+        audio = player.audio
+        for _ in range(5):
+            await world.bot.players.check_voice()
+            clock[0] += 60
+        assert player.audio is audio and player.paused
+
+    run(scenario())
+
+
+def test_a_song_that_takes_long_to_load_isnt_restarted(make_world, monkeypatch):
+    """Loading isn't a stall: restarting it would only load the same song twice at once."""
+    async def scenario():
+        world = await make_world()
+        player = world.bot.players.get(GUILD_ID)
+        await player.connect(world.voice)
+        loaded = asyncio.Event()
+        loads = []
+
+        async def slow_stream(track):
+            loads.append(track.title)
+            if len(loads) == 1:  # only the first is slow, so a second load shows up instead of hanging
+                await loaded.wait()
+
+        world.bot.sources.ensure_stream = slow_stream
+        adding = asyncio.create_task(player.add(track("a")))
+        await settle()
+        clock = [1000.0]
+        monkeypatch.setattr(player_module.time, "monotonic", lambda: clock[0])
+        for _ in range(4):
+            await world.bot.players.check_voice()
+            clock[0] += 61
+        assert loads == ["a"]
+        loaded.set()
+        await adding
+        assert player.audio.track.title == "a"
+
+    run(scenario())
+
+
+def test_waiting_songs_with_nothing_playing_are_started(make_world, monkeypatch):
+    """If play() fails, the song is put back; check_voice starts it once things settle."""
+    async def scenario():
+        world = await make_world()
+        player = world.bot.players.get(GUILD_ID)
+        await player.connect(world.voice)
+        voice = world.voice_client
+        voice.play = Mock(side_effect=discord.ClientException("Not connected to voice."))
+        await player.add(track("a"))
+        assert player.current is None and [t.title for t in player.queue] == ["a"]
+        del voice.play  # back to working
+        clock = [1000.0]
+        monkeypatch.setattr(player_module.time, "monotonic", lambda: clock[0])
+        await world.bot.players.check_voice()
+        clock[0] += 61
+        await world.bot.players.check_voice()
+        assert player.current.title == "a" and voice.after is not None
+
+    run(scenario())
+
+
 def test_a_song_starting_during_a_reconnect_waits_for_it(make_world):
     async def scenario():
         world = await make_world()

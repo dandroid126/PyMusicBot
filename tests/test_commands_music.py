@@ -334,3 +334,17 @@ def test_playnext_goes_to_the_front(make_world, tmp_path):
         assert titles(player) == ["urgent", "a", "b"]
 
     run(scenario())
+
+
+def test_every_command_is_logged_with_who_ran_it(make_world, caplog):
+    """DJ Ai, 2026-12-10: someone ran /skip on the stuck bot and the logs didn't say so."""
+    async def scenario():
+        world = await make_world()
+        user = world.user()
+        caplog.set_level("INFO", logger="pymusicbot.bot")
+        await world.invoke("skip", user)  # refused: nothing is playing
+        await world.invoke("playlist list", user)
+        lines = [r.getMessage() for r in caplog.records if r.name == "pymusicbot.bot"]
+        assert lines == ["/skip by user2 (2) in Test Server", "/playlist list by user2 (2) in Test Server"]
+
+    run(scenario())

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from fakes import FakeAudio
 from pymusicbot.audio.player import GuildPlayer
 from pymusicbot.audio.sources import Resolved, SourceError
 from pymusicbot.audio.track import Requester, Track
@@ -29,6 +30,9 @@ class FakeVoice:
 
     def is_paused(self):
         return self.paused
+
+    def is_playing(self):
+        return self.after is not None
 
     def play(self, source, after):
         self.source, self.after = source, after
@@ -69,7 +73,7 @@ class FakePlayer(GuildPlayer):
         return None if self.fake_voice.disconnected else self.fake_voice
 
     def _make_audio(self, track, position):
-        return SimpleNamespace(position=position, volume=1, cleanup=lambda: None)
+        return FakeAudio(position=position, volume=1, cleanup=lambda: None)
 
 
 @pytest.fixture

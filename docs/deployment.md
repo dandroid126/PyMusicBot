@@ -388,7 +388,9 @@ Every minute the bot calls the monitor with "up" and what it's doing, or "down" 
 - **Not connected to Discord** for more than 2 minutes.
 - **Not playing** for more than 2 minutes where it should be: where it was playing and wasn't
   stopped with `/stop` (or the alone timeout, or by being disconnected by someone), and in every
-  server with both a `/setvc` channel and a default playlist.
+  server with both a `/setvc` channel and a default playlist. Being in the channel with a song
+  that makes no sound for a minute counts as not playing. (The bot also restarts such a song by
+  itself, from where it stopped.)
 
 If the bot crashes, freezes or loses its network, the calls stop, and the monitor alerts on
 that too. With Uptime Kuma:
@@ -444,7 +446,8 @@ back exactly as it was on a new machine. (Your music folder is yours to back up 
 
 The log says what went wrong. Where to find it: `docker compose logs` (Docker Compose), the
 container's **Logs** tab (Docker Desktop), the `start.bat` window (Python on Windows) or
-`journalctl -u pymusicbot` (a systemd service).
+`journalctl -u pymusicbot` (a systemd service). It also lists every slash command, with who ran
+it and in which server, including ones that were refused.
 
 | The log or Discord says | What to do |
 | --- | --- |
